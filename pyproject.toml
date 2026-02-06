@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "eudi-wallet-simulator"
+name = "superuser-digital-identity-wallet"
 version = "0.1.0"
-description = "Standalone EUDI wallet simulator with pluggable credential formats"
+description = "Standalone digital identity wallet simulator with pluggable credential formats"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,10 +15,24 @@ dependencies = [
 ]
 
 [project.scripts]
-eudi-wallet-simulator = "wallet_simulator:main"
+superuser-digital-identity-wallet = "superuser_digital_identity_wallet_cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["tests_*.py"]
+
+[tool.coverage.run]
+source = ["src"]
+relative_files = true
+
+[tool.coverage.paths]
+source = [
+  "src",
+  "/usr/src/src",
+]
