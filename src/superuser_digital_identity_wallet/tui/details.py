@@ -11,7 +11,7 @@ import tempfile
 import textwrap
 from typing import Any
 
-from eudi_wallet.models import DetailPanel, StoredCredential
+from superuser_digital_identity_wallet.models import DetailPanel, StoredCredential
 
 
 class CredentialDetailsView:

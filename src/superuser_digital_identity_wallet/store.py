@@ -5,7 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from eudi_wallet.models import StoredCredential
+from superuser_digital_identity_wallet.models import StoredCredential
 
 
 class WalletStore:
@@ -37,6 +37,7 @@ class WalletStore:
                     holder_private_key_pem=str(entry.get("holder_private_key_pem", "")),
                     received_at=str(entry.get("received_at", "")),
                     offer_uri=entry.get("offer_uri"),
+                    allow_untrusted_x5c=bool(entry.get("allow_untrusted_x5c", False)),
                 )
             )
         items.sort(key=lambda item: item.received_at, reverse=True)

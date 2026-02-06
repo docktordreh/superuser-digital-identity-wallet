@@ -10,22 +10,23 @@ from uuid import uuid4
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from eudi_wallet.formats import (
+from superuser_digital_identity_wallet.formats import (
     CredentialFormatHandler,
     MDocFormatHandler,
     SDJwtVcFormatHandler,
     W3cVcJoseCoseFormatHandler,
 )
-from eudi_wallet.models import StoredCredential
-from eudi_wallet.parsing import parse_claims_csv
-from eudi_wallet.protocols import (
+from superuser_digital_identity_wallet.jwt_utils import X5CTrustError
+from superuser_digital_identity_wallet.models import StoredCredential
+from superuser_digital_identity_wallet.parsing import parse_claims_csv
+from superuser_digital_identity_wallet.protocols import (
     extract_credential_query_and_requested_claims,
     parse_presentation_request_uri,
     present_sd_jwt_credential,
     retrieve_credential_from_offer,
 )
-from eudi_wallet.store import WalletStore
-from eudi_wallet.tui import CredentialDetailsView
+from superuser_digital_identity_wallet.store import WalletStore
+from superuser_digital_identity_wallet.tui import CredentialDetailsView
 
 
 def _default_config_home() -> Path:
@@ -40,12 +41,12 @@ def _default_config_home() -> Path:
 
 
 def _default_wallet_file() -> Path:
-    store_override = os.environ.get("EUDI_WALLET_STORE")
+    store_override = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_STORE")
     if store_override:
         return Path(store_override).expanduser().resolve()
 
     config_path = _default_config_home()
-    return (config_path / "eudi-wallet-simulator" / "wallet.json").resolve()
+    return (config_path / "superuser-digital-identity-wallet" / "wallet.json").resolve()
 
 
 DEFAULT_WALLET_FILE = _default_wallet_file()
@@ -55,7 +56,7 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-class EudiWalletSimulator:
+class SuperuserDigitalIdentityWalletSimulator:
     """Standalone wallet simulator (one-core agnostic)."""
 
     def __init__(self, store_path: Path | None = None):
@@ -87,10 +88,68 @@ class EudiWalletSimulator:
         issuer = decoded.get("payload", {}).get("iss")
         return str(issuer) if issuer else "credential"
 
+    def _decode_with_handler(
+        self,
+        handler: CredentialFormatHandler,
+        credential: str,
+        allow_untrusted_x5c: bool = False,
+    ) -> dict[str, Any]:
+        if not allow_untrusted_x5c:
+            return handler.decode(credential)
+
+        try:
+            return handler.decode(credential, allow_untrusted_x5c=True)  # type: ignore[call-arg]
+        except TypeError as exc:
+            if "allow_untrusted_x5c" not in str(exc):
+                raise
+            return handler.decode(credential)
+
+    def _decode_retrieved_credential(
+        self,
+        format_id: str,
+        credential: str,
+        allow_untrusted_x5c: bool = False,
+    ) -> dict[str, Any]:
+        handler = self._handler_for_format(format_id)
+        return self._decode_with_handler(
+            handler=handler,
+            credential=credential,
+            allow_untrusted_x5c=allow_untrusted_x5c,
+        )
+
+    def _decode_stored_credential(self, credential: StoredCredential) -> dict[str, Any]:
+        handler = self._handler_for_format(credential.format)
+        return self._decode_with_handler(
+            handler=handler,
+            credential=credential.credential,
+            allow_untrusted_x5c=credential.allow_untrusted_x5c,
+        )
+
+    def _prompt_ignore_untrusted_x5c(self, error: Exception) -> bool:
+        print("Warning: issuer x5c certificate chain could not be trusted.")
+        print(f"Reason: {error}")
+        choice = input("Ignore this and store credential anyway? [y/N]: ").strip().lower()
+        return choice in {"y", "yes"}
+
     def receive_credential(self, offer_uri: str, label: str | None = None) -> StoredCredential:
         retrieved = retrieve_credential_from_offer(offer_uri)
-        handler = self._handler_for_format(retrieved.format)
-        decoded = handler.decode(retrieved.credential)
+        allow_untrusted_x5c = False
+        try:
+            decoded = self._decode_retrieved_credential(
+                format_id=retrieved.format,
+                credential=retrieved.credential,
+            )
+        except X5CTrustError as exc:
+            if retrieved.format != SDJwtVcFormatHandler.format_id:
+                raise
+            if not self._prompt_ignore_untrusted_x5c(exc):
+                raise
+            allow_untrusted_x5c = True
+            decoded = self._decode_retrieved_credential(
+                format_id=retrieved.format,
+                credential=retrieved.credential,
+                allow_untrusted_x5c=True,
+            )
         resolved_label = label or self._guess_label(decoded)
 
         stored = StoredCredential(
@@ -101,6 +160,7 @@ class EudiWalletSimulator:
             holder_private_key_pem=retrieved.holder_private_key_pem,
             received_at=_utcnow(),
             offer_uri=offer_uri,
+            allow_untrusted_x5c=allow_untrusted_x5c,
         )
         self.store.add_credential(stored)
         return stored
@@ -122,8 +182,7 @@ class EudiWalletSimulator:
 
     def decode_credential(self, credential_id: str) -> dict[str, Any]:
         credential = self._require_credential(credential_id)
-        handler = self._handler_for_format(credential.format)
-        return handler.decode(credential.credential)
+        return self._decode_stored_credential(credential)
 
     def present_for_verification(
         self,
@@ -155,7 +214,7 @@ class EudiWalletSimulator:
 
     def _claim_key_preview(self, credential: StoredCredential) -> str:
         handler = self._handler_for_format(credential.format)
-        decoded = handler.decode(credential.credential)
+        decoded = self._decode_stored_credential(credential)
         keys = sorted(handler.claim_keys(decoded))
         preview = ", ".join(keys[:5])
         if len(keys) > 5:
@@ -182,7 +241,7 @@ class EudiWalletSimulator:
     def print_credential_details(self, credential_id: str) -> None:
         credential = self._require_credential(credential_id)
 
-        decoded = self._handler_for_format(credential.format).decode(credential.credential)
+        decoded = self._decode_stored_credential(credential)
         self.details_view.show(credential, decoded)
 
     def _matches_request(
@@ -191,7 +250,7 @@ class EudiWalletSimulator:
         requested_claims: list[str] | None,
     ) -> bool:
         handler = self._handler_for_format(credential.format)
-        decoded = handler.decode(credential.credential)
+        decoded = self._decode_stored_credential(credential)
         return handler.matches_requested_claims(decoded, requested_claims)
 
     def find_matching_credentials(
@@ -251,7 +310,7 @@ class EudiWalletSimulator:
         return self.prompt_select_credential(credentials=matching)
 
     def _print_main_menu(self) -> None:
-        print("\nEUDI Wallet Simulator")
+        print("\nSuperuser Digital Identity Wallet")
         print("-" * 32)
         print("1) Receive credential from offer")
         print("2) List stored credentials")

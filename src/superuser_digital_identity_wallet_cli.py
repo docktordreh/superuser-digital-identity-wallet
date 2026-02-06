@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wallet simulator CLI wrapper.
 
-The implementation lives in the standalone `eudi_wallet` package.
+The implementation lives in the standalone `superuser_digital_identity_wallet` package.
 """
 
 from __future__ import annotations
@@ -11,12 +11,15 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from eudi_wallet.parsing import parse_claims_csv
-from eudi_wallet.simulator import DEFAULT_WALLET_FILE, EudiWalletSimulator
+from superuser_digital_identity_wallet.parsing import parse_claims_csv
+from superuser_digital_identity_wallet.simulator import (
+    DEFAULT_WALLET_FILE,
+    SuperuserDigitalIdentityWalletSimulator,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="EUDI wallet simulator")
+    parser = argparse.ArgumentParser(description="Superuser digital identity wallet simulator")
     parser.add_argument(
         "--store",
         default=str(DEFAULT_WALLET_FILE),
@@ -48,28 +51,28 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _build_simulator(store_path: str) -> EudiWalletSimulator:
-    return EudiWalletSimulator(Path(store_path).expanduser().resolve())
+def _build_simulator(store_path: str) -> SuperuserDigitalIdentityWalletSimulator:
+    return SuperuserDigitalIdentityWalletSimulator(Path(store_path).expanduser().resolve())
 
 
-def _run_tui(simulator: EudiWalletSimulator, _args: argparse.Namespace) -> None:
+def _run_tui(simulator: SuperuserDigitalIdentityWalletSimulator, _args: argparse.Namespace) -> None:
     simulator.run_tui()
 
 
-def _run_list(simulator: EudiWalletSimulator, _args: argparse.Namespace) -> None:
+def _run_list(simulator: SuperuserDigitalIdentityWalletSimulator, _args: argparse.Namespace) -> None:
     simulator._print_credentials_table()
 
 
-def _run_receive(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+def _run_receive(simulator: SuperuserDigitalIdentityWalletSimulator, args: argparse.Namespace) -> None:
     stored = simulator.receive_credential(offer_uri=args.offer_uri, label=args.label)
     print(f"Stored credential id: {stored.id}")
 
 
-def _run_view(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+def _run_view(simulator: SuperuserDigitalIdentityWalletSimulator, args: argparse.Namespace) -> None:
     simulator.print_credential_details(args.credential_id)
 
 
-def _run_present(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+def _run_present(simulator: SuperuserDigitalIdentityWalletSimulator, args: argparse.Namespace) -> None:
     requested_claims = None
     if args.claims:
         requested_claims = parse_claims_csv(args.claims)
@@ -82,7 +85,7 @@ def _run_present(simulator: EudiWalletSimulator, args: argparse.Namespace) -> No
     print(json.dumps(result, indent=2))
 
 
-def _run_delete(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+def _run_delete(simulator: SuperuserDigitalIdentityWalletSimulator, args: argparse.Namespace) -> None:
     deleted = simulator.delete_credential(args.credential_id)
     print("Deleted" if deleted else "Credential not found")
 
@@ -92,7 +95,7 @@ def main() -> None:
     args = parser.parse_args()
     simulator = _build_simulator(args.store)
 
-    handlers: dict[str | None, Callable[[EudiWalletSimulator, argparse.Namespace], None]] = {
+    handlers: dict[str | None, Callable[[SuperuserDigitalIdentityWalletSimulator, argparse.Namespace], None]] = {
         None: _run_tui,
         "tui": _run_tui,
         "list": _run_list,

@@ -12,6 +12,7 @@ class StoredCredential:
     holder_private_key_pem: str
     received_at: str
     offer_uri: str | None
+    allow_untrusted_x5c: bool = False
 
 
 @dataclass

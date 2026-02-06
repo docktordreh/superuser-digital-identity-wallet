@@ -9,11 +9,19 @@ import jwt
 import requests
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from eudi_wallet.formats.sd_jwt import (
+from superuser_digital_identity_wallet.formats.sd_jwt import (
     b64url,
     claim_leaf,
+    decode_sd_jwt,
     parse_sd_jwt,
     select_disclosures,
+)
+from superuser_digital_identity_wallet.jwt_utils import (
+    parse_unverified_jwt_header,
+    parse_unverified_jwt_payload,
+    resolve_jwks_for_client,
+    verify_jwt_with_jwk,
+    verify_jwt_with_jwks,
 )
 
 
@@ -34,10 +42,31 @@ def _http_get_json(url: str) -> dict:
     return response.json()
 
 
-def _decode_json_or_jwt(raw: str) -> dict:
-    if raw.count(".") == 2:
-        return jwt.decode(raw, options={"verify_signature": False})
-    return json.loads(raw)
+def _verify_request_object_jwt(raw_jwt: str, client_id_hint: str | None = None) -> dict:
+    header = parse_unverified_jwt_header(raw_jwt)
+    payload_hint = parse_unverified_jwt_payload(raw_jwt)
+    resolved_client_id = client_id_hint
+    if not resolved_client_id and isinstance(payload_hint.get("client_id"), str):
+        resolved_client_id = payload_hint["client_id"]
+
+    header_jwk = header.get("jwk")
+    if isinstance(header_jwk, dict):
+        _, payload = verify_jwt_with_jwk(
+            raw_jwt,
+            header_jwk,
+            issuer=resolved_client_id,
+            header=header,
+        )
+        return payload
+
+    if not resolved_client_id:
+        raise RuntimeError(
+            "Cannot verify request object JWT signature: missing client_id and header jwk"
+        )
+
+    client_jwks = resolve_jwks_for_client(resolved_client_id)
+    _, payload = verify_jwt_with_jwks(raw_jwt, client_jwks, issuer=resolved_client_id)
+    return payload
 
 
 def _parse_inline_auth_request(query: dict[str, list[str]]) -> dict:
@@ -69,6 +98,7 @@ def _parse_inline_auth_request(query: dict[str, list[str]]) -> dict:
 def parse_presentation_request_uri(uri: str) -> dict:
     parsed = urlparse(uri)
     query = parse_qs(parsed.query)
+    client_id_hint = query.get("client_id", [None])[0]
 
     if "request_uri" in query:
         request_uri = query["request_uri"][0]
@@ -77,11 +107,11 @@ def parse_presentation_request_uri(uri: str) -> dict:
         content_type = response.headers.get("Content-Type", "")
         if "application/json" in content_type:
             return response.json()
-        return _decode_json_or_jwt(response.text)
+        return _verify_request_object_jwt(response.text, client_id_hint=client_id_hint)
 
     if "request" in query:
         raw = unquote(query["request"][0])
-        return _decode_json_or_jwt(raw)
+        return _verify_request_object_jwt(raw, client_id_hint=client_id_hint)
 
     return _parse_inline_auth_request(query)
 
@@ -281,9 +311,8 @@ def present_sd_jwt_credential(
         requested_claims=requested_claims,
     )
 
-    issuer_jwt, _, _ = parse_sd_jwt(sd_jwt_credential)
-    payload = jwt.decode(issuer_jwt, options={"verify_signature": False})
-    has_cnf = "cnf" in payload
+    decoded_sd_jwt = decode_sd_jwt(sd_jwt_credential)
+    has_cnf = "cnf" in decoded_sd_jwt.get("payload", {})
     skip_kb_jwt = not has_cnf
 
     vp_token = _build_vp_token(

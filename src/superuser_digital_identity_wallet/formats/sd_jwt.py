@@ -4,7 +4,15 @@ import base64
 import json
 from typing import Any
 
-import jwt
+from superuser_digital_identity_wallet.jwt_utils import (
+    X5CTrustError,
+    parse_unverified_jwt_header,
+    parse_unverified_jwt_payload,
+    resolve_jwks_for_issuer,
+    verify_jwt_with_jwk,
+    verify_jwt_with_jwks,
+    verify_jwt_with_x5c,
+)
 
 
 def b64url(data: bytes) -> str:
@@ -63,14 +71,26 @@ def _decode_disclosures(disclosures_raw: list[str]) -> tuple[list[dict[str, Any]
     return decoded_disclosures, disclosed_claims
 
 
-def _decode_kb_jwt(kb_jwt_raw: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def _decode_kb_jwt(
+    kb_jwt_raw: str | None,
+    issuer_payload: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not kb_jwt_raw:
+        return None, None
+
+    holder_jwk = issuer_payload.get("cnf", {}).get("jwk")
+    if not isinstance(holder_jwk, dict):
+        raise RuntimeError("Cannot verify key binding JWT: missing cnf.jwk in issuer payload")
+
+    return verify_jwt_with_jwk(kb_jwt_raw, holder_jwk)
+
+
+def _decode_kb_jwt_unverified(kb_jwt_raw: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if not kb_jwt_raw:
         return None, None
 
     try:
-        kb_jwt_header = jwt.get_unverified_header(kb_jwt_raw)
-        kb_jwt_payload = jwt.decode(kb_jwt_raw, options={"verify_signature": False})
-        return kb_jwt_header, kb_jwt_payload
+        return parse_unverified_jwt_header(kb_jwt_raw), parse_unverified_jwt_payload(kb_jwt_raw)
     except Exception:
         return None, None
 
@@ -81,13 +101,54 @@ def _merge_claims(payload: dict[str, Any], disclosed_claims: dict[str, Any]) -> 
     return claims
 
 
-def decode_sd_jwt(sd_jwt_credential: str) -> dict[str, Any]:
+def decode_sd_jwt(
+    sd_jwt_credential: str,
+    *,
+    allow_untrusted_x5c: bool = False,
+) -> dict[str, Any]:
     issuer_jwt, disclosures_raw, kb_jwt_raw = parse_sd_jwt(sd_jwt_credential)
-    header = jwt.get_unverified_header(issuer_jwt)
-    payload = jwt.decode(issuer_jwt, options={"verify_signature": False})
+
+    issuer_header = parse_unverified_jwt_header(issuer_jwt)
+    issuer_payload_hint = parse_unverified_jwt_payload(issuer_jwt)
+    issuer = issuer_payload_hint.get("iss")
+    if not isinstance(issuer, str) or not issuer:
+        raise RuntimeError("Cannot verify SD-JWT issuer signature: missing issuer (iss) claim")
+
+    signature_verified = True
+    if isinstance(issuer_header.get("jwk"), dict):
+        header, payload = verify_jwt_with_jwk(
+            issuer_jwt,
+            issuer_header["jwk"],
+            issuer=issuer,
+            header=issuer_header,
+        )
+    elif isinstance(issuer_header.get("x5c"), list) and issuer_header["x5c"]:
+        try:
+            header, payload = verify_jwt_with_x5c(
+                issuer_jwt,
+                issuer_header["x5c"],
+                issuer=issuer,
+                header=issuer_header,
+            )
+        except X5CTrustError:
+            if not allow_untrusted_x5c:
+                raise
+            header = issuer_header
+            payload = issuer_payload_hint
+            signature_verified = False
+    else:
+        issuer_jwks = resolve_jwks_for_issuer(issuer)
+        header, payload = verify_jwt_with_jwks(
+            issuer_jwt,
+            issuer_jwks,
+            issuer=issuer,
+        )
 
     decoded_disclosures, disclosed_claims = _decode_disclosures(disclosures_raw)
-    kb_jwt_header, kb_jwt_payload = _decode_kb_jwt(kb_jwt_raw)
+    if signature_verified:
+        kb_jwt_header, kb_jwt_payload = _decode_kb_jwt(kb_jwt_raw, payload)
+    else:
+        kb_jwt_header, kb_jwt_payload = _decode_kb_jwt_unverified(kb_jwt_raw)
     claims = _merge_claims(payload, disclosed_claims)
 
     return {
@@ -102,6 +163,7 @@ def decode_sd_jwt(sd_jwt_credential: str) -> dict[str, Any]:
         "kb_jwt_header": kb_jwt_header,
         "kb_jwt_payload": kb_jwt_payload,
         "claims": claims,
+        "issuer_signature_verified": signature_verified,
     }
 
 
@@ -138,8 +200,8 @@ def select_disclosures(
 class SDJwtVcFormatHandler:
     format_id = "sd-jwt-vc"
 
-    def decode(self, credential: str) -> dict[str, Any]:
-        return decode_sd_jwt(credential)
+    def decode(self, credential: str, *, allow_untrusted_x5c: bool = False) -> dict[str, Any]:
+        return decode_sd_jwt(credential, allow_untrusted_x5c=allow_untrusted_x5c)
 
     def claim_keys(self, decoded_credential: dict[str, Any]) -> set[str]:
         return {str(key) for key in decoded_credential.get("claims", {}).keys()}
