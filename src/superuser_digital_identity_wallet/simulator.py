@@ -392,7 +392,7 @@ class SuperuserDigitalIdentityWalletSimulator:
         if sys.stdin.isatty() and sys.stdout.isatty():
             self._show_credentials_with_scroll(credentials, title="Stored credentials")
             return
-        self._print_credentials_table_for(credentials)
+        self._print_credentials_table()
 
     def _handle_view_action(self) -> None:
         credential_id = self.prompt_select_credential()

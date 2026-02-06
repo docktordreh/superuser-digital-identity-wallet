@@ -163,7 +163,19 @@ def _extract_dcql_credential_claims(credentials: list[dict]) -> list[str] | None
             continue
 
         if all(isinstance(segment, str) for segment in path_value):
-            requested_claims.append(claim_leaf(".".join(path_value)))
+            path_segments = [segment for segment in path_value if segment]
+            if not path_segments:
+                continue
+
+            treat_as_multiple_paths = len(path_segments) > 1 and any(
+                segment.startswith("$") or "." in segment or "[" in segment
+                for segment in path_segments
+            )
+            if treat_as_multiple_paths:
+                requested_claims.extend(claim_leaf(segment) for segment in path_segments)
+                continue
+
+            requested_claims.append(claim_leaf(".".join(path_segments)))
             continue
 
         for path in path_value:
