@@ -7,9 +7,11 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
+from lxml import etree
+from signxml import XMLSigner, methods
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
 import superuser_digital_identity_wallet.jwt_utils as jwt_utils
@@ -20,6 +22,7 @@ def _clear_jwks_caches() -> None:
     jwt_utils._ISSUER_JWKS_CACHE.clear()
     jwt_utils._CLIENT_JWKS_CACHE.clear()
     jwt_utils._SYSTEM_TRUSTED_ROOTS_CACHE = None
+    jwt_utils._TSL_TRUSTED_ANCHORS_CACHE = None
 
 
 def _public_jwk(private_key: ec.EllipticCurvePrivateKey, kid: str | None = None) -> dict[str, str]:
@@ -92,6 +95,60 @@ def _issue_certificate(
         .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
         .sign(issuer_private_key, algorithm=hashes.SHA256())
     )
+
+
+def _issue_rsa_self_signed_certificate(common_name: str) -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "DE"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Trust List Signer"),
+            x509.NameAttribute(NameOID.COMMON_NAME, common_name),
+        ]
+    )
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
+        .not_valid_after(datetime.now(timezone.utc) + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(private_key, algorithm=hashes.SHA256())
+    )
+    return private_key, certificate
+
+
+def _build_signed_tsl_xml(service_certificates: list[x509.Certificate], signer_key, signer_cert: x509.Certificate) -> str:
+    root = etree.Element("{%s}TrustServiceStatusList" % jwt_utils.TSL_NS, nsmap={None: jwt_utils.TSL_NS})
+    provider_list = etree.SubElement(root, "{%s}TrustServiceProviderList" % jwt_utils.TSL_NS)
+    provider = etree.SubElement(provider_list, "{%s}TrustServiceProvider" % jwt_utils.TSL_NS)
+    services = etree.SubElement(provider, "{%s}TSPServices" % jwt_utils.TSL_NS)
+
+    for service_cert in service_certificates:
+        service = etree.SubElement(services, "{%s}TSPService" % jwt_utils.TSL_NS)
+        service_info = etree.SubElement(service, "{%s}ServiceInformation" % jwt_utils.TSL_NS)
+        service_identity = etree.SubElement(service_info, "{%s}ServiceDigitalIdentity" % jwt_utils.TSL_NS)
+        digital_id = etree.SubElement(service_identity, "{%s}DigitalId" % jwt_utils.TSL_NS)
+        cert_elem = etree.SubElement(digital_id, "{%s}X509Certificate" % jwt_utils.TSL_NS)
+        cert_elem.text = base64.b64encode(service_cert.public_bytes(serialization.Encoding.DER)).decode("ascii")
+
+    signer = XMLSigner(
+        method=methods.enveloped,
+        signature_algorithm="rsa-sha256",
+        digest_algorithm="sha256",
+    )
+    signed = signer.sign(
+        root,
+        key=signer_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+        cert=signer_cert.public_bytes(serialization.Encoding.PEM),
+    )
+    return etree.tostring(signed, encoding="utf-8", xml_declaration=True).decode("utf-8")
 
 
 def test_parse_unverified_header_and_payload() -> None:
@@ -177,6 +234,9 @@ def test_verify_jwt_with_x5c_chain() -> None:
         headers={"alg": "ES256", "x5c": [x5c_entry]},
     )
 
+    trusted_root = x509.load_der_x509_certificate(base64.b64decode(x5c_entry))
+    jwt_utils._TSL_TRUSTED_ANCHORS_CACHE = [trusted_root]
+
     _, payload = jwt_utils.verify_jwt_with_x5c(
         token,
         [x5c_entry],
@@ -195,6 +255,9 @@ def test_verify_jwt_with_x5c_logs_chain_details(caplog: pytest.LogCaptureFixture
         algorithm="ES256",
         headers={"alg": "ES256", "x5c": [x5c_entry]},
     )
+
+    trusted_root = x509.load_der_x509_certificate(base64.b64decode(x5c_entry))
+    jwt_utils._TSL_TRUSTED_ANCHORS_CACHE = [trusted_root]
 
     with caplog.at_level(logging.INFO, logger=jwt_utils.__name__):
         jwt_utils.verify_jwt_with_x5c(
@@ -271,6 +334,7 @@ def test_verify_jwt_with_x5c_falls_back_to_system_roots(
 
     monkeypatch.setattr(jwt_utils, "_load_trusted_roots_from_env", lambda: [unknown_root_cert])
     monkeypatch.setattr(jwt_utils, "_load_system_trusted_roots", lambda: [trusted_root_cert])
+    monkeypatch.setenv("SUPERUSER_DIGITAL_IDENTITY_WALLET_ALLOW_SYSTEM_TRUST_STORE", "1")
 
     _, payload = jwt_utils.verify_jwt_with_x5c(
         token,
@@ -278,3 +342,46 @@ def test_verify_jwt_with_x5c_falls_back_to_system_roots(
         issuer="https://issuer.example",
     )
     assert payload["iss"] == "https://issuer.example"
+
+
+def test_load_tsl_trust_anchors_from_signed_xml(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    signer_key, signer_cert = _issue_rsa_self_signed_certificate("German Trusted List Signer")
+
+    root_key = ec.generate_private_key(ec.SECP256R1())
+    root_name = x509.Name(
+        [
+            x509.NameAttribute(NameOID.COUNTRY_NAME, "DE"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Trust List"),
+            x509.NameAttribute(NameOID.COMMON_NAME, "Trust Root"),
+        ]
+    )
+    trusted_root_cert = _issue_certificate(
+        subject_name=root_name,
+        issuer_name=root_name,
+        public_key=root_key.public_key(),
+        issuer_private_key=root_key,
+        is_ca=True,
+    )
+
+    signed_tsl_xml = _build_signed_tsl_xml([trusted_root_cert], signer_key, signer_cert)
+    tsl_path = tmp_path / "tl.xml"
+    tsl_path.write_text(signed_tsl_xml, encoding="utf-8")
+
+    signer_pin_path = tmp_path / "tsl-signer.pem"
+    signer_pin_path.write_text(
+        signer_cert.public_bytes(serialization.Encoding.PEM).decode("utf-8"),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUST_LIST_TSL_FILE", str(tsl_path))
+    monkeypatch.setenv(
+        "SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUST_LIST_SIGNER_CERT_FILE",
+        str(signer_pin_path),
+    )
+
+    roots = jwt_utils._load_tsl_trust_anchors()
+    assert len(roots) == 1
+    assert roots[0].fingerprint(hashes.SHA256()) == trusted_root_cert.fingerprint(hashes.SHA256())

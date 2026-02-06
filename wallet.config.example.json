@@ -1,0 +1,17 @@
+{
+  "store": "~/.config/superuser-digital-identity-wallet/wallet.json",
+  "log": {
+    "x5c": false
+  },
+  "trust": {
+    "pins": [
+      "/path/root-a.pem",
+      "/path/root-b.pem"
+    ],
+    "tsl_url": "https://tl.bundesnetzagentur.de/TL-DE.xml",
+    "tsl_signer_pins": [
+      "/path/tsl-signer-pin.pem"
+    ],
+    "allow_system_store": false
+  }
+}

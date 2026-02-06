@@ -12,6 +12,7 @@ dependencies = [
   "cryptography>=42",
   "PyJWT>=2.8",
   "requests>=2.31",
+  "signxml>=4.0",
 ]
 
 [project.scripts]

@@ -20,6 +20,7 @@ from superuser_digital_identity_wallet.formats.sd_jwt import (
     parse_sd_jwt,
     select_disclosures,
 )
+import superuser_digital_identity_wallet.jwt_utils as jwt_utils
 from superuser_digital_identity_wallet.jwt_utils import X5CTrustError
 
 
@@ -228,6 +229,10 @@ def test_claim_leaf_and_handler_requested_claim_match() -> None:
 
 def test_decode_sd_jwt_verifies_via_x5c_when_no_jwk_or_jwks(monkeypatch: pytest.MonkeyPatch) -> None:
     sd_jwt = _build_signed_sd_jwt_with_x5c()
+    issuer_jwt, _, _ = parse_sd_jwt(sd_jwt)
+    issuer_header = jwt.get_unverified_header(issuer_jwt)
+    trusted_root = x509.load_der_x509_certificate(base64.b64decode(issuer_header["x5c"][0]))
+    monkeypatch.setattr(jwt_utils, "_load_trusted_roots_from_env", lambda: [trusted_root])
 
     monkeypatch.setattr(
         "superuser_digital_identity_wallet.formats.sd_jwt.resolve_jwks_for_issuer",

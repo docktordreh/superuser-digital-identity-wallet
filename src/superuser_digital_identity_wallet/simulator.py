@@ -10,6 +10,11 @@ from uuid import uuid4
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from superuser_digital_identity_wallet.config import (
+    config_value,
+    default_config_home,
+    default_wallet_store_file,
+)
 from superuser_digital_identity_wallet.formats import (
     CredentialFormatHandler,
     MDocFormatHandler,
@@ -30,14 +35,7 @@ from superuser_digital_identity_wallet.tui import CredentialDetailsView
 
 
 def _default_config_home() -> Path:
-    config_dir = os.environ.get("XDG_CONFIG_HOME") or os.environ.get("XDG_CONFIG_DIR")
-    if not config_dir:
-        return Path.home() / ".config"
-
-    config_path = Path(config_dir).expanduser()
-    if config_path.is_absolute():
-        return config_path
-    return Path.home() / ".config"
+    return default_config_home()
 
 
 def _default_wallet_file() -> Path:
@@ -45,8 +43,11 @@ def _default_wallet_file() -> Path:
     if store_override:
         return Path(store_override).expanduser().resolve()
 
-    config_path = _default_config_home()
-    return (config_path / "superuser-digital-identity-wallet" / "wallet.json").resolve()
+    configured_store = config_value("store")
+    if isinstance(configured_store, str) and configured_store.strip():
+        return Path(configured_store).expanduser().resolve()
+
+    return default_wallet_store_file()
 
 
 DEFAULT_WALLET_FILE = _default_wallet_file()

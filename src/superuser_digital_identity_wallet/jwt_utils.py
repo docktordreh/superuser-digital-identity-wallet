@@ -6,25 +6,33 @@ import logging
 import os
 import ssl
 import warnings
+import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import urlparse
 
 import jwt
 import requests
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.utils import CryptographyDeprecationWarning
+
+from superuser_digital_identity_wallet.config import config_bool, config_value
 
 
 _ISSUER_JWKS_CACHE: dict[str, dict[str, Any]] = {}
 _CLIENT_JWKS_CACHE: dict[str, dict[str, Any]] = {}
 _SYSTEM_TRUSTED_ROOTS_CACHE: list[x509.Certificate] | None = None
+_TSL_TRUSTED_ANCHORS_CACHE: list[x509.Certificate] | None = None
 _LOGGER = logging.getLogger(__name__)
 
 
 class X5CTrustError(RuntimeError):
     """Raised when x5c chain trust anchor validation fails."""
+
+
+TSL_NS = "http://uri.etsi.org/02231/v2#"
+DS_NS = "http://www.w3.org/2000/09/xmldsig#"
 
 WELL_KNOWN_SEGMENT = ".well-known"
 WELL_KNOWN_CREDENTIAL_ISSUER_PATH = "/.well-known/openid-credential-issuer"
@@ -177,9 +185,33 @@ def _cert_summary(certificate: x509.Certificate) -> str:
     return f"subject='{subject}', issuer='{issuer}', sha256={fingerprint}"
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_or_config_bool(env_name: str, config_path: str, default: bool = False) -> bool:
+    if os.environ.get(env_name) is not None:
+        return _env_bool(env_name, default=default)
+    return config_bool(config_path, default=default)
+
+
+def _path_entries_from_raw(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
 def _is_x5c_trace_enabled() -> bool:
-    value = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_LOG_X5C", "").strip().lower()
-    return value in {"1", "true", "yes", "on"}
+    return _env_or_config_bool(
+        "SUPERUSER_DIGITAL_IDENTITY_WALLET_LOG_X5C",
+        "log.x5c",
+        default=False,
+    )
 
 
 def _log_x5c(message: str, *args: object) -> None:
@@ -190,16 +222,165 @@ def _log_x5c(message: str, *args: object) -> None:
 
 
 def _load_trusted_roots_from_env() -> list[x509.Certificate]:
-    roots_file = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUSTED_ROOT_CA_FILE", "").strip()
-    if not roots_file:
+    configured_roots = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUSTED_ROOT_CA_FILE")
+    if configured_roots is None:
+        root_paths = _path_entries_from_raw(config_value("trust.pins", []))
+    else:
+        root_paths = _path_entries_from_raw(configured_roots)
+
+    if not root_paths:
         return []
 
     roots: list[x509.Certificate] = []
-    for path in [item.strip() for item in roots_file.split(",") if item.strip()]:
+    for path in root_paths:
         with open(path, encoding="utf-8") as handle:
             pem_blob = handle.read()
         roots.extend(_load_pem_certificates(pem_blob))
     return roots
+
+
+def _load_der_certificate_from_base64(encoded: str) -> x509.Certificate | None:
+    try:
+        der = base64.b64decode(encoded)
+        return _load_der_certificate_with_compat_warnings_ignored(der)
+    except Exception:
+        return None
+
+
+def _dedupe_certificates(certificates: list[x509.Certificate]) -> list[x509.Certificate]:
+    deduped: list[x509.Certificate] = []
+    seen: set[str] = set()
+    for certificate in certificates:
+        fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        deduped.append(certificate)
+    return deduped
+
+
+def _read_bytes_from_file_or_url(path: str | None, url: str | None) -> bytes | None:
+    if path:
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    if not url:
+        return None
+
+    response = requests.get(url, timeout=30)
+    response.raise_for_status()
+    return response.content
+
+
+def _load_trust_list_signer_pins() -> list[x509.Certificate]:
+    signer_pins_raw = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUST_LIST_SIGNER_CERT_FILE")
+    if signer_pins_raw is None:
+        signer_paths = _path_entries_from_raw(config_value("trust.tsl_signer_pins", []))
+    else:
+        signer_paths = _path_entries_from_raw(signer_pins_raw)
+
+    if not signer_paths:
+        return []
+
+    certificates: list[x509.Certificate] = []
+    for path in signer_paths:
+        with open(path, encoding="utf-8") as handle:
+            certificates.extend(_load_pem_certificates(handle.read()))
+    return _dedupe_certificates(certificates)
+
+
+def _verify_trust_list_xml_signature(tsl_xml: bytes, signer_pins: list[x509.Certificate]) -> None:
+    if not signer_pins:
+        raise RuntimeError(
+            "Trust list is configured but trust list signer pins are missing. "
+            "Configure SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUST_LIST_SIGNER_CERT_FILE."
+        )
+
+    try:
+        from signxml.exceptions import InvalidSignature
+        from signxml.verifier import XMLVerifier
+    except Exception as exc:
+        raise RuntimeError("Missing dependency for XML trust list verification: install signxml") from exc
+
+    verification_errors: list[str] = []
+    for pin in signer_pins:
+        cert_pem = pin.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+        try:
+            XMLVerifier().verify(tsl_xml, x509_cert=cert_pem, expect_references=False)
+            return
+        except InvalidSignature as exc:
+            verification_errors.append(str(exc))
+        except Exception as exc:
+            verification_errors.append(str(exc))
+
+    detail = verification_errors[-1] if verification_errors else "signature mismatch"
+    raise RuntimeError(f"Trust list XML signature validation failed against configured signer pins: {detail}")
+
+
+def _extract_tsl_trust_anchors(tsl_xml: bytes) -> list[x509.Certificate]:
+    root = ET.fromstring(tsl_xml)
+
+    direct_path = (
+        f".//{{{TSL_NS}}}ServiceDigitalIdentity/"
+        f"{{{TSL_NS}}}DigitalId/"
+        f"{{{TSL_NS}}}X509Certificate"
+    )
+    ds_path = (
+        f".//{{{TSL_NS}}}ServiceDigitalIdentity/"
+        f"{{{TSL_NS}}}DigitalId/"
+        f"{{{DS_NS}}}X509Data/"
+        f"{{{DS_NS}}}X509Certificate"
+    )
+
+    certificates: list[x509.Certificate] = []
+    for element in list(root.findall(direct_path)) + list(root.findall(ds_path)):
+        if not element.text:
+            continue
+        certificate = _load_der_certificate_from_base64(element.text.strip())
+        if certificate is not None:
+            certificates.append(certificate)
+
+    return _dedupe_certificates(certificates)
+
+
+def _load_tsl_trust_anchors() -> list[x509.Certificate]:
+    global _TSL_TRUSTED_ANCHORS_CACHE
+    if _TSL_TRUSTED_ANCHORS_CACHE is not None:
+        return _TSL_TRUSTED_ANCHORS_CACHE
+
+    tsl_file = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUST_LIST_TSL_FILE")
+    if tsl_file is None:
+        tsl_file = config_value("trust.tsl_file")
+
+    tsl_url = os.environ.get("SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUST_LIST_TSL_URL")
+    if tsl_url is None:
+        tsl_url = config_value("trust.tsl_url")
+
+    tsl_xml = _read_bytes_from_file_or_url(
+        path=str(tsl_file).strip() if isinstance(tsl_file, str) and tsl_file.strip() else None,
+        url=str(tsl_url).strip() if isinstance(tsl_url, str) and tsl_url.strip() else None,
+    )
+    if not tsl_xml:
+        _TSL_TRUSTED_ANCHORS_CACHE = []
+        return []
+
+    signer_pins = _load_trust_list_signer_pins()
+    _verify_trust_list_xml_signature(tsl_xml, signer_pins)
+
+    anchors = _extract_tsl_trust_anchors(tsl_xml)
+    if not anchors:
+        raise RuntimeError("Trust list XML did not contain parseable trust anchors")
+
+    _TSL_TRUSTED_ANCHORS_CACHE = anchors
+    return anchors
+
+
+def _allow_system_trust_store() -> bool:
+    return _env_or_config_bool(
+        "SUPERUSER_DIGITAL_IDENTITY_WALLET_ALLOW_SYSTEM_TRUST_STORE",
+        "trust.allow_system_store",
+        default=False,
+    )
 
 
 def _load_system_trusted_roots() -> list[x509.Certificate]:
@@ -261,26 +442,43 @@ def _verify_x5c_chain_if_trusted_roots_present(chain: list[x509.Certificate]) ->
     for index in range(len(chain) - 1):
         _verify_certificate_signature(chain[index], chain[index + 1].public_key())
 
-    env_roots = _load_trusted_roots_from_env()
-    if not env_roots:
-        _log_x5c(
-            "x5c trust anchor check skipped: SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUSTED_ROOT_CA_FILE is not configured"
-        )
-        return
-
     top = chain[-1]
-    if _is_certificate_trusted_by_roots(top, env_roots):
-        _log_x5c("x5c trust anchor matched configured roots: %s", _cert_summary(top))
-        return
 
-    system_roots = _load_system_trusted_roots()
-    if _is_certificate_trusted_by_roots(top, system_roots):
-        _log_x5c("x5c trust anchor matched system trust store: %s", _cert_summary(top))
-        return
+    env_roots = _load_trusted_roots_from_env()
+    if env_roots:
+        if _is_certificate_trusted_by_roots(top, env_roots):
+            _log_x5c("x5c trust anchor matched configured local pins: %s", _cert_summary(top))
+            return
+        _log_x5c("x5c trust anchor did not match configured local pins")
+    else:
+        _log_x5c(
+            "x5c local pins not configured: SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUSTED_ROOT_CA_FILE is empty"
+        )
+
+    try:
+        trust_list_anchors = _load_tsl_trust_anchors()
+    except Exception as exc:
+        raise X5CTrustError(f"Failed to load trusted anchors from trust list XML: {exc}") from exc
+    if trust_list_anchors:
+        if _is_certificate_trusted_by_roots(top, trust_list_anchors):
+            _log_x5c("x5c trust anchor matched trust list anchors: %s", _cert_summary(top))
+            return
+        _log_x5c("x5c trust anchor did not match trust list anchors")
+    else:
+        _log_x5c(
+            "trust list XML anchors not configured: set trust list XML env vars to enable provider trust"
+        )
+
+    if _allow_system_trust_store():
+        system_roots = _load_system_trusted_roots()
+        if _is_certificate_trusted_by_roots(top, system_roots):
+            _log_x5c("x5c trust anchor matched system trust store: %s", _cert_summary(top))
+            return
+        _log_x5c("x5c trust anchor did not match system trust store")
 
     raise X5CTrustError(
-        "JWT x5c chain is not trusted by configured roots or system trust store. "
-        "Configure SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUSTED_ROOT_CA_FILE with the root CA PEM if needed."
+        "JWT x5c chain is not trusted by configured local pins or trust list XML anchors. "
+        "Configure SUPERUSER_DIGITAL_IDENTITY_WALLET_TRUSTED_ROOT_CA_FILE and/or trust list XML env vars."
     )
 
 

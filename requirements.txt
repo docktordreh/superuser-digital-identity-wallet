@@ -1,0 +1,6 @@
+cryptography>=42
+PyJWT>=2.8
+requests>=2.31
+signxml>=4.0
+pytest>=8.3
+pytest-cov>=6.2
