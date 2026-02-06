@@ -20,6 +20,7 @@ from superuser_digital_identity_wallet.jwt_utils import (
     parse_unverified_jwt_header,
     parse_unverified_jwt_payload,
     resolve_jwks_for_client,
+    verify_jwt_with_x5c,
     verify_jwt_with_jwk,
     verify_jwt_with_jwks,
 )
@@ -42,7 +43,11 @@ def _http_get_json(url: str) -> dict:
     return response.json()
 
 
-def _verify_request_object_jwt(raw_jwt: str, client_id_hint: str | None = None) -> dict:
+def _verify_request_object_jwt(
+    raw_jwt: str,
+    client_id_hint: str | None = None,
+    client_jwks_hint: str | None = None,
+) -> dict:
     header = parse_unverified_jwt_header(raw_jwt)
     payload_hint = parse_unverified_jwt_payload(raw_jwt)
     resolved_client_id = client_id_hint
@@ -59,12 +64,36 @@ def _verify_request_object_jwt(raw_jwt: str, client_id_hint: str | None = None) 
         )
         return payload
 
+    header_x5c = header.get("x5c")
+    if isinstance(header_x5c, list) and header_x5c:
+        _, payload = verify_jwt_with_x5c(
+            raw_jwt,
+            header_x5c,
+            issuer=None,
+            header=header,
+        )
+        payload_client_id = payload.get("client_id")
+        if (
+            resolved_client_id
+            and isinstance(payload_client_id, str)
+            and payload_client_id != resolved_client_id
+        ):
+            raise RuntimeError(
+                "Request object client_id mismatch between URI hint and signed payload"
+            )
+        return payload
+
     if not resolved_client_id:
         raise RuntimeError(
             "Cannot verify request object JWT signature: missing client_id and header jwk"
         )
 
-    client_jwks = resolve_jwks_for_client(resolved_client_id)
+    try:
+        client_jwks = resolve_jwks_for_client(resolved_client_id)
+    except RuntimeError:
+        if not client_jwks_hint:
+            raise
+        client_jwks = resolve_jwks_for_client(client_jwks_hint)
     _, payload = verify_jwt_with_jwks(raw_jwt, client_jwks, issuer=resolved_client_id)
     return payload
 
@@ -107,7 +136,11 @@ def parse_presentation_request_uri(uri: str) -> dict:
         content_type = response.headers.get("Content-Type", "")
         if "application/json" in content_type:
             return response.json()
-        return _verify_request_object_jwt(response.text, client_id_hint=client_id_hint)
+        return _verify_request_object_jwt(
+            response.text,
+            client_id_hint=client_id_hint,
+            client_jwks_hint=request_uri,
+        )
 
     if "request" in query:
         raw = unquote(query["request"][0])
@@ -125,7 +158,20 @@ def _extract_dcql_credential_claims(credentials: list[dict]) -> list[str] | None
     for claim in claims_spec:
         if not isinstance(claim, dict) or "path" not in claim:
             continue
-        for path in claim["path"]:
+        path_value = claim.get("path")
+        if not isinstance(path_value, list) or not path_value:
+            continue
+
+        if all(isinstance(segment, str) for segment in path_value):
+            requested_claims.append(claim_leaf(".".join(path_value)))
+            continue
+
+        for path in path_value:
+            if isinstance(path, list):
+                segments = [str(segment) for segment in path if str(segment)]
+                if segments:
+                    requested_claims.append(claim_leaf(".".join(segments)))
+                continue
             requested_claims.append(claim_leaf(str(path)))
     return requested_claims
 

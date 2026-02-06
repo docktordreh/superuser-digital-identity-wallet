@@ -539,13 +539,20 @@ def _metadata_candidate_urls(identifier: str) -> list[str]:
         host + WELL_KNOWN_OAUTH_AUTHORIZATION_SERVER_PATH,
     ]
     if path and path != "/":
-        urls.extend(
-            [
-                host + WELL_KNOWN_CREDENTIAL_ISSUER_PATH + path,
-                host + WELL_KNOWN_OPENID_CONFIGURATION_PATH + path,
-                host + WELL_KNOWN_OAUTH_AUTHORIZATION_SERVER_PATH + path,
-            ]
-        )
+        current = path.rstrip("/")
+        while current and current != "/":
+            urls.extend(
+                [
+                    host + WELL_KNOWN_CREDENTIAL_ISSUER_PATH + current,
+                    host + WELL_KNOWN_OPENID_CONFIGURATION_PATH + current,
+                    host + WELL_KNOWN_OAUTH_AUTHORIZATION_SERVER_PATH + current,
+                ]
+            )
+            if "/" not in current[1:]:
+                break
+            current = current.rsplit("/", 1)[0]
+            if not current.startswith("/"):
+                current = f"/{current}"
 
     seen: set[str] = set()
     deduped: list[str] = []
@@ -570,6 +577,24 @@ def _jwks_from_document(document: dict[str, Any]) -> dict[str, Any] | None:
         return _http_get_json(jwks_uri)
 
     return None
+
+
+def _client_id_metadata_base_candidates(client_id: str) -> list[str]:
+    if client_id.startswith("x509_san_dns:"):
+        host = client_id.split(":", 1)[1].strip().strip("/")
+        if host:
+            return [f"https://{host}"]
+        return []
+
+    if client_id.startswith("verifier_attestation:"):
+        value = client_id.split(":", 1)[1].strip()
+        if not value:
+            return []
+        if value.startswith("http://") or value.startswith("https://"):
+            return [value.rstrip("/")]
+        return [f"https://{value.strip('/')}" ]
+
+    return []
 
 
 def resolve_jwks_for_issuer(issuer: str) -> dict[str, Any]:
@@ -605,6 +630,10 @@ def resolve_jwks_for_client(client_id: str) -> dict[str, Any]:
     if parsed.scheme and parsed.netloc:
         candidate_urls.append(client_id)
         candidate_urls.extend(_metadata_candidate_urls(client_id))
+
+    for base in _client_id_metadata_base_candidates(client_id):
+        candidate_urls.append(base)
+        candidate_urls.extend(_metadata_candidate_urls(base))
 
     seen: set[str] = set()
     for url in candidate_urls:
