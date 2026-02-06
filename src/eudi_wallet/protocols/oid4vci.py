@@ -44,15 +44,7 @@ def _fetch_issuer_metadata(issuer: str) -> dict:
         return data
 
     tried: list[tuple[str, str]] = []
-    urls_to_try = [issuer.rstrip("/") + "/.well-known/openid-credential-issuer"]
-    parsed = urlparse(issuer)
-    if parsed.scheme and parsed.netloc:
-        urls_to_try.append(f"{parsed.scheme}://{parsed.netloc}/.well-known/openid-credential-issuer")
-        if parsed.path and parsed.path != "/":
-            urls_to_try.append(
-                f"{parsed.scheme}://{parsed.netloc}/.well-known/openid-credential-issuer{parsed.path}"
-            )
-
+    urls_to_try = _issuer_metadata_urls(issuer)
     last_error: Exception | None = None
     for url in urls_to_try:
         try:
@@ -64,6 +56,40 @@ def _fetch_issuer_metadata(issuer: str) -> dict:
 
     tried_desc = ", ".join([f"{url} ({message})" for url, message in tried])
     raise RuntimeError(f"Failed to fetch issuer metadata. Tried: {tried_desc}") from last_error
+
+
+def _issuer_metadata_urls(issuer: str) -> list[str]:
+    urls_to_try = [issuer.rstrip("/") + "/.well-known/openid-credential-issuer"]
+    parsed = urlparse(issuer)
+    if parsed.scheme and parsed.netloc:
+        urls_to_try.append(f"{parsed.scheme}://{parsed.netloc}/.well-known/openid-credential-issuer")
+        if parsed.path and parsed.path != "/":
+            urls_to_try.append(
+                f"{parsed.scheme}://{parsed.netloc}/.well-known/openid-credential-issuer{parsed.path}"
+            )
+    return urls_to_try
+
+
+def _token_payload_variants(
+    pre_auth_code: str,
+    user_pin: str | None,
+    client_id: str | None,
+) -> list[dict[str, str]]:
+    base = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
+        "pre-authorized_code": pre_auth_code,
+    }
+
+    variants: list[dict[str, str]] = []
+    for with_client in (False, True):
+        payload = dict(base)
+        if with_client and client_id:
+            payload["client_id"] = client_id
+        variants.append(payload)
+        if user_pin:
+            variants.append({**payload, "user_pin": user_pin})
+            variants.append({**payload, "tx_code": user_pin})
+    return variants
 
 
 def _derive_token_endpoint_from_credential_endpoint(credential_endpoint: str) -> str:
@@ -95,20 +121,11 @@ def _get_token(
     client_id: str | None,
 ) -> dict:
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    base = {
-        "grant_type": "urn:ietf:params:oauth:grant-type:pre-authorized_code",
-        "pre-authorized_code": pre_auth_code,
-    }
-
-    variants: list[dict[str, str]] = []
-    for with_client in (False, True):
-        payload = dict(base)
-        if with_client and client_id:
-            payload["client_id"] = client_id
-        variants.append(payload)
-        if user_pin:
-            variants.append({**payload, "user_pin": user_pin})
-            variants.append({**payload, "tx_code": user_pin})
+    variants = _token_payload_variants(
+        pre_auth_code=pre_auth_code,
+        user_pin=user_pin,
+        client_id=client_id,
+    )
 
     last_status = None
     last_body = None
@@ -179,30 +196,69 @@ def _request_credential(
     return response.json()
 
 
-def retrieve_credential_from_offer(credential_offer_uri: str) -> RetrievedCredential:
+def _resolve_offer(credential_offer_uri: str) -> tuple[dict, str | None]:
     offer_json, offer_uri_http = _parse_credential_offer_uri(credential_offer_uri)
+    if not offer_uri_http:
+        return offer_json, offer_uri_http
 
-    if offer_uri_http:
-        refreshed_offer, _ = _http_get_json(offer_uri_http)
-        offer_json = refreshed_offer
+    refreshed_offer, _ = _http_get_json(offer_uri_http)
+    return refreshed_offer, offer_uri_http
 
-    credential_issuer = offer_json["credential_issuer"]
+
+def _extract_pre_auth_grant(offer_json: dict) -> tuple[dict, str]:
     grants = offer_json.get("grants", {})
-    configuration_ids = offer_json.get("credential_configuration_ids") or []
-    metadata = _fetch_issuer_metadata(credential_issuer)
-    token_endpoint, credential_endpoint = _resolve_endpoints(metadata, offer_uri_http)
-
     pre_auth_grant = grants.get("urn:ietf:params:oauth:grant-type:pre-authorized_code") or {}
     pre_auth_code = pre_auth_grant.get("pre-authorized_code")
     if not pre_auth_code:
         raise RuntimeError("Offer missing pre-authorized_code")
+    return pre_auth_grant, pre_auth_code
 
-    user_pin = None
+
+def _prompt_for_pin(pre_auth_grant: dict) -> str | None:
     if pre_auth_grant.get("user_pin_required") is True:
-        user_pin = input("Enter user PIN (required): ").strip() or None
-    else:
-        maybe_pin = input("Enter PIN/tx_code if required (or press Enter): ").strip()
-        user_pin = maybe_pin or None
+        return input("Enter user PIN (required): ").strip() or None
+    maybe_pin = input("Enter PIN/tx_code if required (or press Enter): ").strip()
+    return maybe_pin or None
+
+
+def _resolve_nonce(credential_issuer: str, access_token: str, c_nonce: str | None) -> str | None:
+    nonce_endpoint = _derive_nonce_endpoint(credential_issuer)
+    try:
+        fetched_nonce = _fetch_nonce(nonce_endpoint, access_token)
+        if fetched_nonce:
+            return fetched_nonce
+    except Exception:
+        pass
+    return c_nonce
+
+
+def _extract_issued_credential(cred_response: dict) -> str:
+    issued = cred_response.get("credential") or cred_response.get("credentials", [None])[0] or cred_response
+    if isinstance(issued, dict) and "credential" in issued:
+        issued = issued["credential"]
+    if not isinstance(issued, str):
+        raise RuntimeError(f"Expected string credential, got {type(issued)}")
+    return issued
+
+
+def _serialize_private_key(holder_priv: ec.EllipticCurvePrivateKey) -> str:
+    return holder_priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+
+
+def retrieve_credential_from_offer(credential_offer_uri: str) -> RetrievedCredential:
+    offer_json, offer_uri_http = _resolve_offer(credential_offer_uri)
+
+    credential_issuer = offer_json["credential_issuer"]
+    configuration_ids = offer_json.get("credential_configuration_ids") or []
+    metadata = _fetch_issuer_metadata(credential_issuer)
+    token_endpoint, credential_endpoint = _resolve_endpoints(metadata, offer_uri_http)
+
+    pre_auth_grant, pre_auth_code = _extract_pre_auth_grant(offer_json)
+    user_pin = _prompt_for_pin(pre_auth_grant)
 
     token = _get_token(
         token_endpoint=token_endpoint,
@@ -212,14 +268,7 @@ def retrieve_credential_from_offer(credential_offer_uri: str) -> RetrievedCreden
     )
 
     access_token = token["access_token"]
-    c_nonce = token.get("c_nonce")
-    nonce_endpoint = _derive_nonce_endpoint(credential_issuer)
-    try:
-        fetched_nonce = _fetch_nonce(nonce_endpoint, access_token)
-        if fetched_nonce:
-            c_nonce = fetched_nonce
-    except Exception:
-        pass
+    c_nonce = _resolve_nonce(credential_issuer, access_token, token.get("c_nonce"))
 
     holder_priv = ec.generate_private_key(ec.SECP256R1())
     proof_jwt = _build_proof_jwt(
@@ -233,18 +282,8 @@ def retrieve_credential_from_offer(credential_offer_uri: str) -> RetrievedCreden
         proof_jwt=proof_jwt,
         credential_configuration_id=configuration_ids[0] if configuration_ids else None,
     )
-
-    issued = cred_response.get("credential") or cred_response.get("credentials", [None])[0] or cred_response
-    if isinstance(issued, dict) and "credential" in issued:
-        issued = issued["credential"]
-    if not isinstance(issued, str):
-        raise RuntimeError(f"Expected string credential, got {type(issued)}")
-
-    holder_private_key_pem = holder_priv.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("utf-8")
+    issued = _extract_issued_credential(cred_response)
+    holder_private_key_pem = _serialize_private_key(holder_priv)
 
     return RetrievedCredential(
         credential=issued,

@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Callable
 
+from eudi_wallet.parsing import parse_claims_csv
 from eudi_wallet.simulator import DEFAULT_WALLET_FILE, EudiWalletSimulator
 
 
@@ -46,44 +48,62 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_simulator(store_path: str) -> EudiWalletSimulator:
+    return EudiWalletSimulator(Path(store_path).expanduser().resolve())
+
+
+def _run_tui(simulator: EudiWalletSimulator, _args: argparse.Namespace) -> None:
+    simulator.run_tui()
+
+
+def _run_list(simulator: EudiWalletSimulator, _args: argparse.Namespace) -> None:
+    simulator._print_credentials_table()
+
+
+def _run_receive(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+    stored = simulator.receive_credential(offer_uri=args.offer_uri, label=args.label)
+    print(f"Stored credential id: {stored.id}")
+
+
+def _run_view(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+    simulator.print_credential_details(args.credential_id)
+
+
+def _run_present(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+    requested_claims = None
+    if args.claims:
+        requested_claims = parse_claims_csv(args.claims)
+
+    result = simulator.present_for_verification(
+        credential_id=args.credential_id,
+        presentation_request_uri=args.request_uri,
+        requested_claims=requested_claims,
+    )
+    print(json.dumps(result, indent=2))
+
+
+def _run_delete(simulator: EudiWalletSimulator, args: argparse.Namespace) -> None:
+    deleted = simulator.delete_credential(args.credential_id)
+    print("Deleted" if deleted else "Credential not found")
+
+
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    simulator = _build_simulator(args.store)
 
-    simulator = EudiWalletSimulator(Path(args.store).expanduser().resolve())
-
-    if args.command in (None, "tui"):
-        simulator.run_tui()
-        return
-
-    if args.command == "list":
-        simulator._print_credentials_table()
-        return
-
-    if args.command == "receive":
-        stored = simulator.receive_credential(offer_uri=args.offer_uri, label=args.label)
-        print(f"Stored credential id: {stored.id}")
-        return
-
-    if args.command == "view":
-        simulator.print_credential_details(args.credential_id)
-        return
-
-    if args.command == "present":
-        requested_claims = None
-        if args.claims:
-            requested_claims = [claim.strip() for claim in args.claims.split(",") if claim.strip()]
-        result = simulator.present_for_verification(
-            credential_id=args.credential_id,
-            presentation_request_uri=args.request_uri,
-            requested_claims=requested_claims,
-        )
-        print(json.dumps(result, indent=2))
-        return
-
-    if args.command == "delete":
-        deleted = simulator.delete_credential(args.credential_id)
-        print("Deleted" if deleted else "Credential not found")
+    handlers: dict[str | None, Callable[[EudiWalletSimulator, argparse.Namespace], None]] = {
+        None: _run_tui,
+        "tui": _run_tui,
+        "list": _run_list,
+        "receive": _run_receive,
+        "view": _run_view,
+        "present": _run_present,
+        "delete": _run_delete,
+    }
+    handler = handlers.get(args.command)
+    if handler:
+        handler(simulator, args)
         return
 
     raise RuntimeError(f"Unsupported command: {args.command}")

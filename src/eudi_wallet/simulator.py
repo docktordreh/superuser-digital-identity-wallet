@@ -17,6 +17,7 @@ from eudi_wallet.formats import (
     W3cVcJoseCoseFormatHandler,
 )
 from eudi_wallet.models import StoredCredential
+from eudi_wallet.parsing import parse_claims_csv
 from eudi_wallet.protocols import (
     extract_credential_query_and_requested_claims,
     parse_presentation_request_uri,
@@ -27,19 +28,23 @@ from eudi_wallet.store import WalletStore
 from eudi_wallet.tui import CredentialDetailsView
 
 
+def _default_config_home() -> Path:
+    config_dir = os.environ.get("XDG_CONFIG_HOME") or os.environ.get("XDG_CONFIG_DIR")
+    if not config_dir:
+        return Path.home() / ".config"
+
+    config_path = Path(config_dir).expanduser()
+    if config_path.is_absolute():
+        return config_path
+    return Path.home() / ".config"
+
+
 def _default_wallet_file() -> Path:
     store_override = os.environ.get("EUDI_WALLET_STORE")
     if store_override:
         return Path(store_override).expanduser().resolve()
 
-    config_dir = os.environ.get("XDG_CONFIG_HOME") or os.environ.get("XDG_CONFIG_DIR")
-    if config_dir:
-        config_path = Path(config_dir).expanduser()
-        if not config_path.is_absolute():
-            config_path = Path.home() / ".config"
-    else:
-        config_path = Path.home() / ".config"
-
+    config_path = _default_config_home()
     return (config_path / "eudi-wallet-simulator" / "wallet.json").resolve()
 
 
@@ -109,10 +114,14 @@ class EudiWalletSimulator:
     def delete_credential(self, credential_id: str) -> bool:
         return self.store.delete_credential(credential_id)
 
-    def decode_credential(self, credential_id: str) -> dict[str, Any]:
+    def _require_credential(self, credential_id: str) -> StoredCredential:
         credential = self.get_credential(credential_id)
         if credential is None:
             raise ValueError(f"Credential not found: {credential_id}")
+        return credential
+
+    def decode_credential(self, credential_id: str) -> dict[str, Any]:
+        credential = self._require_credential(credential_id)
         handler = self._handler_for_format(credential.format)
         return handler.decode(credential.credential)
 
@@ -122,9 +131,7 @@ class EudiWalletSimulator:
         presentation_request_uri: str,
         requested_claims: list[str] | None = None,
     ) -> dict[str, Any]:
-        credential = self.get_credential(credential_id)
-        if credential is None:
-            raise ValueError(f"Credential not found: {credential_id}")
+        credential = self._require_credential(credential_id)
 
         if credential.format != SDJwtVcFormatHandler.format_id:
             raise NotImplementedError(
@@ -146,6 +153,15 @@ class EudiWalletSimulator:
             requested_claims=requested_claims,
         )
 
+    def _claim_key_preview(self, credential: StoredCredential) -> str:
+        handler = self._handler_for_format(credential.format)
+        decoded = handler.decode(credential.credential)
+        keys = sorted(handler.claim_keys(decoded))
+        preview = ", ".join(keys[:5])
+        if len(keys) > 5:
+            return preview + ", ..."
+        return preview
+
     def _print_credentials_table_for(self, credentials: list[StoredCredential]) -> None:
         if not credentials:
             print("No stored credentials")
@@ -154,12 +170,7 @@ class EudiWalletSimulator:
         print(f"{'#':<4}{'ID':<10}{'Format':<16}{'Received':<27}{'Label':<35}Claim keys")
         print("-" * 130)
         for index, credential in enumerate(credentials, start=1):
-            handler = self._handler_for_format(credential.format)
-            decoded = handler.decode(credential.credential)
-            keys = sorted(handler.claim_keys(decoded))
-            key_preview = ", ".join(keys[:5])
-            if len(keys) > 5:
-                key_preview += ", ..."
+            key_preview = self._claim_key_preview(credential)
             print(
                 f"{index:<4}{credential.id[:8]:<10}{credential.format[:14]:<16}"
                 f"{credential.received_at:<27}{credential.label[:33]:<35}{key_preview}"
@@ -169,9 +180,7 @@ class EudiWalletSimulator:
         self._print_credentials_table_for(self.list_credentials())
 
     def print_credential_details(self, credential_id: str) -> None:
-        credential = self.get_credential(credential_id)
-        if credential is None:
-            raise ValueError(f"Credential not found: {credential_id}")
+        credential = self._require_credential(credential_id)
 
         decoded = self._handler_for_format(credential.format).decode(credential.credential)
         self.details_view.show(credential, decoded)
@@ -241,69 +250,86 @@ class EudiWalletSimulator:
         print(f"Matching credentials: {len(matching)}")
         return self.prompt_select_credential(credentials=matching)
 
-    def run_tui(self) -> None:
-        while True:
-            print("\nEUDI Wallet Simulator")
-            print("-" * 32)
-            print("1) Receive credential from offer")
-            print("2) List stored credentials")
-            print("3) View credential details")
-            print("4) Present credential for verification")
-            print("5) Delete credential")
-            print("0) Exit")
+    def _print_main_menu(self) -> None:
+        print("\nEUDI Wallet Simulator")
+        print("-" * 32)
+        print("1) Receive credential from offer")
+        print("2) List stored credentials")
+        print("3) View credential details")
+        print("4) Present credential for verification")
+        print("5) Delete credential")
+        print("0) Exit")
 
-            choice = input("Select action: ").strip()
-            if choice == "0":
-                return
+    def _prompt_requested_claims(self) -> list[str] | None:
+        claims_input = input("Claims to disclose (comma-separated, enter for all): ").strip()
+        if not claims_input:
+            return None
+        return parse_claims_csv(claims_input)
 
-            try:
-                if choice == "1":
-                    offer_uri = input("Credential offer URI: ").strip()
-                    label = input("Optional label (enter to auto): ").strip() or None
-                    stored = self.receive_credential(offer_uri=offer_uri, label=label)
-                    print(f"Stored credential: {stored.id}")
-                    continue
+    def _handle_receive_action(self) -> None:
+        offer_uri = input("Credential offer URI: ").strip()
+        label = input("Optional label (enter to auto): ").strip() or None
+        stored = self.receive_credential(offer_uri=offer_uri, label=label)
+        print(f"Stored credential: {stored.id}")
 
-                if choice == "2":
-                    self._print_credentials_table()
-                    continue
+    def _handle_list_action(self) -> None:
+        self._print_credentials_table()
 
-                if choice == "3":
-                    credential_id = self.prompt_select_credential()
-                    if credential_id:
-                        self.print_credential_details(credential_id)
-                    continue
+    def _handle_view_action(self) -> None:
+        credential_id = self.prompt_select_credential()
+        if credential_id:
+            self.print_credential_details(credential_id)
 
-                if choice == "4":
-                    request_uri = input("OID4VP presentation request URI: ").strip()
-                    credential_id = self.prompt_select_credential_for_request(request_uri)
-                    if not credential_id:
-                        continue
-                    claims_input = input(
-                        "Claims to disclose (comma-separated, enter for all): "
-                    ).strip()
-                    requested_claims = None
-                    if claims_input:
-                        requested_claims = [
-                            claim.strip() for claim in claims_input.split(",") if claim.strip()
-                        ]
-                    result = self.present_for_verification(
-                        credential_id=credential_id,
-                        presentation_request_uri=request_uri,
-                        requested_claims=requested_claims,
-                    )
-                    print("Verification response:")
-                    print(json.dumps(result, indent=2))
-                    continue
+    def _handle_present_action(self) -> None:
+        request_uri = input("OID4VP presentation request URI: ").strip()
+        credential_id = self.prompt_select_credential_for_request(request_uri)
+        if not credential_id:
+            return
 
-                if choice == "5":
-                    credential_id = self.prompt_select_credential()
-                    if credential_id and self.delete_credential(credential_id):
-                        print("Credential deleted")
-                    elif credential_id:
-                        print("Credential not found")
-                    continue
+        requested_claims = self._prompt_requested_claims()
+        result = self.present_for_verification(
+            credential_id=credential_id,
+            presentation_request_uri=request_uri,
+            requested_claims=requested_claims,
+        )
+        print("Verification response:")
+        print(json.dumps(result, indent=2))
 
+    def _handle_delete_action(self) -> None:
+        credential_id = self.prompt_select_credential()
+        if credential_id and self.delete_credential(credential_id):
+            print("Credential deleted")
+            return
+        if credential_id:
+            print("Credential not found")
+
+    def _handle_menu_choice(self, choice: str) -> bool:
+        actions = {
+            "1": self._handle_receive_action,
+            "2": self._handle_list_action,
+            "3": self._handle_view_action,
+            "4": self._handle_present_action,
+            "5": self._handle_delete_action,
+        }
+        action = actions.get(choice)
+        if action is None:
+            return False
+        action()
+        return True
+
+    def _run_tui_iteration(self) -> bool:
+        self._print_main_menu()
+        choice = input("Select action: ").strip()
+        if choice == "0":
+            return False
+
+        try:
+            if not self._handle_menu_choice(choice):
                 print("Unknown option")
-            except Exception as exc:
-                print(f"Action failed: {exc}")
+        except Exception as exc:
+            print(f"Action failed: {exc}")
+        return True
+
+    def run_tui(self) -> None:
+        while self._run_tui_iteration():
+            continue

@@ -34,25 +34,13 @@ def _http_get_json(url: str) -> dict:
     return response.json()
 
 
-def parse_presentation_request_uri(uri: str) -> dict:
-    parsed = urlparse(uri)
-    query = parse_qs(parsed.query)
+def _decode_json_or_jwt(raw: str) -> dict:
+    if raw.count(".") == 2:
+        return jwt.decode(raw, options={"verify_signature": False})
+    return json.loads(raw)
 
-    if "request_uri" in query:
-        request_uri = query["request_uri"][0]
-        response = requests.get(request_uri, timeout=30)
-        response.raise_for_status()
-        content_type = response.headers.get("Content-Type", "")
-        if "application/json" in content_type:
-            return response.json()
-        return jwt.decode(response.text, options={"verify_signature": False})
 
-    if "request" in query:
-        raw = unquote(query["request"][0])
-        if raw.count(".") == 2:
-            return jwt.decode(raw, options={"verify_signature": False})
-        return json.loads(raw)
-
+def _parse_inline_auth_request(query: dict[str, list[str]]) -> dict:
     auth_request: dict = {}
     for key in [
         "client_id",
@@ -68,14 +56,93 @@ def parse_presentation_request_uri(uri: str) -> dict:
         value = query[key][0]
         if key in ["presentation_definition", "dcql_query"]:
             auth_request[key] = json.loads(unquote(value))
-        else:
-            auth_request[key] = value
+            continue
+        auth_request[key] = value
 
     if "presentation_definition_uri" in query:
         pd_uri = query["presentation_definition_uri"][0]
         auth_request["presentation_definition"] = _http_get_json(pd_uri)
 
     return auth_request
+
+
+def parse_presentation_request_uri(uri: str) -> dict:
+    parsed = urlparse(uri)
+    query = parse_qs(parsed.query)
+
+    if "request_uri" in query:
+        request_uri = query["request_uri"][0]
+        response = requests.get(request_uri, timeout=30)
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "")
+        if "application/json" in content_type:
+            return response.json()
+        return _decode_json_or_jwt(response.text)
+
+    if "request" in query:
+        raw = unquote(query["request"][0])
+        return _decode_json_or_jwt(raw)
+
+    return _parse_inline_auth_request(query)
+
+
+def _extract_dcql_credential_claims(credentials: list[dict]) -> list[str] | None:
+    claims_spec = credentials[0].get("claims", []) if credentials else []
+    if not claims_spec:
+        return None
+
+    requested_claims: list[str] = []
+    for claim in claims_spec:
+        if not isinstance(claim, dict) or "path" not in claim:
+            continue
+        for path in claim["path"]:
+            requested_claims.append(claim_leaf(str(path)))
+    return requested_claims
+
+
+def _extract_presentation_definition_claims(input_descriptors: list[dict]) -> list[str] | None:
+    def _descriptor_paths(descriptor: dict) -> list[str]:
+        constraints = descriptor.get("constraints", {})
+        fields = constraints.get("fields", [])
+        paths: list[str] = []
+        for field in fields:
+            paths.extend([claim_leaf(str(path)) for path in field.get("path", [])])
+        return paths
+
+    requested_claims: list[str] = []
+    for descriptor in input_descriptors:
+        requested_claims.extend(_descriptor_paths(descriptor))
+    if not requested_claims:
+        return None
+    return requested_claims
+
+
+def _extract_from_dcql(
+    dcql_query: dict,
+    requested_claims: list[str] | None,
+) -> tuple[str | None, list[str] | None]:
+    credentials = dcql_query.get("credentials", [])
+    if not credentials:
+        return None, requested_claims
+
+    credential_query_id = credentials[0].get("id")
+    if requested_claims is not None:
+        return credential_query_id, requested_claims
+    return credential_query_id, _extract_dcql_credential_claims(credentials)
+
+
+def _extract_from_presentation_definition(
+    presentation_definition: dict,
+    requested_claims: list[str] | None,
+) -> tuple[str | None, list[str] | None]:
+    input_descriptors = presentation_definition.get("input_descriptors", [])
+    if not input_descriptors:
+        return None, requested_claims
+
+    credential_query_id = input_descriptors[0].get("id")
+    if requested_claims is not None:
+        return credential_query_id, requested_claims
+    return credential_query_id, _extract_presentation_definition_claims(input_descriptors)
 
 
 def extract_credential_query_and_requested_claims(
@@ -90,32 +157,13 @@ def extract_credential_query_and_requested_claims(
 
     if dcql_query:
         request_format = "dcql"
-        credentials = dcql_query.get("credentials", [])
-        if credentials:
-            credential_query_id = credentials[0].get("id")
-            if requested_claims is None:
-                claims_spec = credentials[0].get("claims", [])
-                if claims_spec:
-                    requested_claims = []
-                    for claim in claims_spec:
-                        if isinstance(claim, dict) and "path" in claim:
-                            for path in claim["path"]:
-                                requested_claims.append(claim_leaf(str(path)))
+        credential_query_id, requested_claims = _extract_from_dcql(dcql_query, requested_claims)
 
     if not credential_query_id and presentation_definition:
-        input_descriptors = presentation_definition.get("input_descriptors", [])
-        if input_descriptors:
-            credential_query_id = input_descriptors[0].get("id")
-            if requested_claims is None:
-                requested_claims = []
-                for descriptor in input_descriptors:
-                    constraints = descriptor.get("constraints", {})
-                    fields = constraints.get("fields", [])
-                    for field in fields:
-                        for path in field.get("path", []):
-                            requested_claims.append(claim_leaf(str(path)))
-                if not requested_claims:
-                    requested_claims = None
+        credential_query_id, requested_claims = _extract_from_presentation_definition(
+            presentation_definition,
+            requested_claims,
+        )
 
     return credential_query_id, requested_claims, request_format
 

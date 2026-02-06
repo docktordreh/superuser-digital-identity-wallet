@@ -43,11 +43,7 @@ def decode_disclosure(encoded_disclosure: str) -> list[Any] | None:
         return None
 
 
-def decode_sd_jwt(sd_jwt_credential: str) -> dict[str, Any]:
-    issuer_jwt, disclosures_raw, kb_jwt_raw = parse_sd_jwt(sd_jwt_credential)
-    header = jwt.get_unverified_header(issuer_jwt)
-    payload = jwt.decode(issuer_jwt, options={"verify_signature": False})
-
+def _decode_disclosures(disclosures_raw: list[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     decoded_disclosures: list[dict[str, Any]] = []
     disclosed_claims: dict[str, Any] = {}
 
@@ -59,22 +55,40 @@ def decode_sd_jwt(sd_jwt_credential: str) -> dict[str, Any]:
             salt, key, value = disclosure
             decoded_disclosures.append({"salt": salt, "key": key, "value": value})
             disclosed_claims[str(key)] = value
-        elif len(disclosure) == 2:
+            continue
+        if len(disclosure) == 2:
             salt, value = disclosure
             decoded_disclosures.append({"salt": salt, "value": value})
 
-    kb_jwt_header = None
-    kb_jwt_payload = None
-    if kb_jwt_raw:
-        try:
-            kb_jwt_header = jwt.get_unverified_header(kb_jwt_raw)
-            kb_jwt_payload = jwt.decode(kb_jwt_raw, options={"verify_signature": False})
-        except Exception:
-            kb_jwt_header = None
-            kb_jwt_payload = None
+    return decoded_disclosures, disclosed_claims
 
-    claims = {k: v for k, v in payload.items() if k not in ("_sd", "_sd_alg")}
+
+def _decode_kb_jwt(kb_jwt_raw: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not kb_jwt_raw:
+        return None, None
+
+    try:
+        kb_jwt_header = jwt.get_unverified_header(kb_jwt_raw)
+        kb_jwt_payload = jwt.decode(kb_jwt_raw, options={"verify_signature": False})
+        return kb_jwt_header, kb_jwt_payload
+    except Exception:
+        return None, None
+
+
+def _merge_claims(payload: dict[str, Any], disclosed_claims: dict[str, Any]) -> dict[str, Any]:
+    claims = {key: value for key, value in payload.items() if key not in ("_sd", "_sd_alg")}
     claims.update(disclosed_claims)
+    return claims
+
+
+def decode_sd_jwt(sd_jwt_credential: str) -> dict[str, Any]:
+    issuer_jwt, disclosures_raw, kb_jwt_raw = parse_sd_jwt(sd_jwt_credential)
+    header = jwt.get_unverified_header(issuer_jwt)
+    payload = jwt.decode(issuer_jwt, options={"verify_signature": False})
+
+    decoded_disclosures, disclosed_claims = _decode_disclosures(disclosures_raw)
+    kb_jwt_header, kb_jwt_payload = _decode_kb_jwt(kb_jwt_raw)
+    claims = _merge_claims(payload, disclosed_claims)
 
     return {
         "raw": sd_jwt_credential,
@@ -110,14 +124,13 @@ def select_disclosures(
     requested_exact = {str(claim).strip() for claim in requested_claims if str(claim).strip()}
     requested_leafs = {claim_leaf(claim) for claim in requested_exact}
 
-    selected = []
+    selected: list[str] = []
     for disclosure in all_disclosures:
         decoded = decode_disclosure(disclosure)
-        if decoded and len(decoded) >= 3:
-            key = str(decoded[1])
-            if key in requested_exact or key in requested_leafs:
-                selected.append(disclosure)
-        elif decoded and len(decoded) == 2:
+        if decoded and len(decoded) >= 3 and str(decoded[1]) in (requested_exact | requested_leafs):
+            selected.append(disclosure)
+            continue
+        if decoded and len(decoded) == 2:
             selected.append(disclosure)
     return selected
 

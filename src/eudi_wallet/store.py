@@ -50,10 +50,10 @@ class WalletStore:
         return credential
 
     def get_credential(self, credential_id: str) -> StoredCredential | None:
-        for credential in self.list_credentials():
-            if credential.id == credential_id:
-                return credential
-        return None
+        return next(
+            (credential for credential in self.list_credentials() if credential.id == credential_id),
+            None,
+        )
 
     def delete_credential(self, credential_id: str) -> bool:
         payload = self._load_raw()
