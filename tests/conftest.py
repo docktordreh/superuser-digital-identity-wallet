@@ -18,7 +18,11 @@ import superuser_digital_identity_wallet.jwt_utils as jwt_utils
 
 
 @pytest.fixture(autouse=True)
-def _clear_jwt_utils_caches() -> None:
+def _clear_jwt_utils_caches(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv(
+        "SUPERUSER_DIGITAL_IDENTITY_WALLET_CONFIG_FILE",
+        str(tmp_path / "wallet-config.json"),
+    )
     wallet_config.clear_wallet_config_cache()
     jwt_utils._SYSTEM_TRUSTED_ROOTS_CACHE = None
     jwt_utils._TSL_TRUSTED_ANCHORS_CACHE = None
