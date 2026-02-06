@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,12 @@ from superuser_digital_identity_wallet.protocols import (
     retrieve_credential_from_offer,
 )
 from superuser_digital_identity_wallet.store import WalletStore
-from superuser_digital_identity_wallet.tui import CredentialDetailsView
+from superuser_digital_identity_wallet.tui import (
+    CredentialDetailsView,
+    CredentialListRow,
+    CredentialListView,
+    WalletMainMenuView,
+)
 
 
 def _default_config_home() -> Path:
@@ -63,6 +69,8 @@ class SuperuserDigitalIdentityWalletSimulator:
     def __init__(self, store_path: Path | None = None):
         self.store = WalletStore(store_path or DEFAULT_WALLET_FILE)
         self.details_view = CredentialDetailsView()
+        self.list_view = CredentialListView()
+        self.menu_view = WalletMainMenuView()
         self.handlers: dict[str, CredentialFormatHandler] = {
             SDJwtVcFormatHandler.format_id: SDJwtVcFormatHandler(),
             W3cVcJoseCoseFormatHandler.format_id: W3cVcJoseCoseFormatHandler(),
@@ -239,6 +247,44 @@ class SuperuserDigitalIdentityWalletSimulator:
     def _print_credentials_table(self) -> None:
         self._print_credentials_table_for(self.list_credentials())
 
+    def _credential_rows(self, credentials: list[StoredCredential]) -> list[CredentialListRow]:
+        rows: list[CredentialListRow] = []
+        for index, credential in enumerate(credentials, start=1):
+            rows.append(
+                CredentialListRow(
+                    index=index,
+                    credential_id=credential.id,
+                    format_id=credential.format,
+                    received_at=credential.received_at,
+                    label=credential.label,
+                    claim_preview=self._claim_key_preview(credential),
+                )
+            )
+        return rows
+
+    def _show_credentials_with_scroll(
+        self,
+        credentials: list[StoredCredential],
+        *,
+        title: str,
+    ) -> None:
+        rows = self._credential_rows(credentials)
+        self.list_view.show(rows, title=title)
+
+    def _select_credential_with_scroll(
+        self,
+        credentials: list[StoredCredential],
+        *,
+        title: str,
+    ) -> str | None:
+        rows = self._credential_rows(credentials)
+        selected_row = self.list_view.select(rows, title=title)
+        if selected_row is None:
+            return None
+        if selected_row < 0 or selected_row >= len(credentials):
+            return None
+        return credentials[selected_row].id
+
     def print_credential_details(self, credential_id: str) -> None:
         credential = self._require_credential(credential_id)
 
@@ -275,6 +321,15 @@ class SuperuserDigitalIdentityWalletSimulator:
         credentials = credentials if credentials is not None else self.list_credentials()
         if not credentials:
             print("No stored credentials")
+            return None
+
+        selected_with_scroll = self._select_credential_with_scroll(
+            credentials,
+            title="Select credential",
+        )
+        if selected_with_scroll:
+            return selected_with_scroll
+        if sys.stdin.isatty() and sys.stdout.isatty():
             return None
 
         self._print_credentials_table_for(credentials)
@@ -333,7 +388,11 @@ class SuperuserDigitalIdentityWalletSimulator:
         print(f"Stored credential: {stored.id}")
 
     def _handle_list_action(self) -> None:
-        self._print_credentials_table()
+        credentials = self.list_credentials()
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            self._show_credentials_with_scroll(credentials, title="Stored credentials")
+            return
+        self._print_credentials_table_for(credentials)
 
     def _handle_view_action(self) -> None:
         credential_id = self.prompt_select_credential()
@@ -391,5 +450,21 @@ class SuperuserDigitalIdentityWalletSimulator:
         return True
 
     def run_tui(self) -> None:
-        while self._run_tui_iteration():
-            continue
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            while self._run_tui_iteration():
+                continue
+            return
+
+        while True:
+            choice = self.menu_view.select_action()
+            if choice in (None, "0"):
+                return
+
+            try:
+                if not self._handle_menu_choice(choice):
+                    print("Unknown option")
+            except Exception as exc:
+                print(f"Action failed: {exc}")
+
+            if choice in {"1", "4", "5"}:
+                input("\nPress Enter to return to menu...")
