@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from urllib.parse import parse_qs, unquote, urlparse
+
+import jwt
+import requests
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from eudi_wallet.formats.sd_jwt import (
+    b64url,
+    claim_leaf,
+    parse_sd_jwt,
+    select_disclosures,
+)
+
+
+def _sha256_b64url(data: str) -> str:
+    return b64url(hashlib.sha256(data.encode("utf-8")).digest())
+
+
+def _ec_public_jwk(pub: ec.EllipticCurvePublicKey) -> dict[str, str]:
+    nums = pub.public_numbers()
+    x = nums.x.to_bytes(32, "big")
+    y = nums.y.to_bytes(32, "big")
+    return {"kty": "EC", "crv": "P-256", "x": b64url(x), "y": b64url(y)}
+
+
+def _http_get_json(url: str) -> dict:
+    response = requests.get(url, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def parse_presentation_request_uri(uri: str) -> dict:
+    parsed = urlparse(uri)
+    query = parse_qs(parsed.query)
+
+    if "request_uri" in query:
+        request_uri = query["request_uri"][0]
+        response = requests.get(request_uri, timeout=30)
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "")
+        if "application/json" in content_type:
+            return response.json()
+        return jwt.decode(response.text, options={"verify_signature": False})
+
+    if "request" in query:
+        raw = unquote(query["request"][0])
+        if raw.count(".") == 2:
+            return jwt.decode(raw, options={"verify_signature": False})
+        return json.loads(raw)
+
+    auth_request: dict = {}
+    for key in [
+        "client_id",
+        "response_uri",
+        "response_type",
+        "nonce",
+        "state",
+        "presentation_definition",
+        "dcql_query",
+    ]:
+        if key not in query:
+            continue
+        value = query[key][0]
+        if key in ["presentation_definition", "dcql_query"]:
+            auth_request[key] = json.loads(unquote(value))
+        else:
+            auth_request[key] = value
+
+    if "presentation_definition_uri" in query:
+        pd_uri = query["presentation_definition_uri"][0]
+        auth_request["presentation_definition"] = _http_get_json(pd_uri)
+
+    return auth_request
+
+
+def extract_credential_query_and_requested_claims(
+    auth_request: dict,
+    requested_claims: list[str] | None = None,
+) -> tuple[str | None, list[str] | None, str]:
+    presentation_definition = auth_request.get("presentation_definition", {})
+    dcql_query = auth_request.get("dcql_query", {})
+
+    credential_query_id = None
+    request_format = "presentation_definition"
+
+    if dcql_query:
+        request_format = "dcql"
+        credentials = dcql_query.get("credentials", [])
+        if credentials:
+            credential_query_id = credentials[0].get("id")
+            if requested_claims is None:
+                claims_spec = credentials[0].get("claims", [])
+                if claims_spec:
+                    requested_claims = []
+                    for claim in claims_spec:
+                        if isinstance(claim, dict) and "path" in claim:
+                            for path in claim["path"]:
+                                requested_claims.append(claim_leaf(str(path)))
+
+    if not credential_query_id and presentation_definition:
+        input_descriptors = presentation_definition.get("input_descriptors", [])
+        if input_descriptors:
+            credential_query_id = input_descriptors[0].get("id")
+            if requested_claims is None:
+                requested_claims = []
+                for descriptor in input_descriptors:
+                    constraints = descriptor.get("constraints", {})
+                    fields = constraints.get("fields", [])
+                    for field in fields:
+                        for path in field.get("path", []):
+                            requested_claims.append(claim_leaf(str(path)))
+                if not requested_claims:
+                    requested_claims = None
+
+    return credential_query_id, requested_claims, request_format
+
+
+def _build_kb_jwt(
+    sd_jwt_with_disclosures: str,
+    audience: str,
+    nonce: str,
+    holder_priv: ec.EllipticCurvePrivateKey,
+) -> str:
+    header = {"typ": "kb+jwt", "alg": "ES256"}
+    payload = {
+        "iat": int(time.time()),
+        "aud": audience,
+        "nonce": nonce,
+        "sd_hash": _sha256_b64url(sd_jwt_with_disclosures),
+    }
+    token = jwt.encode(payload, holder_priv, algorithm="ES256", headers=header)
+    return token.decode("utf-8") if isinstance(token, bytes) else token
+
+
+def _build_vp_token(
+    sd_jwt_credential: str,
+    audience: str,
+    nonce: str,
+    holder_priv: ec.EllipticCurvePrivateKey | None,
+    requested_claims: list[str] | None,
+    skip_kb_jwt: bool,
+) -> str:
+    issuer_jwt, all_disclosures, _ = parse_sd_jwt(sd_jwt_credential)
+    selected_disclosures = select_disclosures(all_disclosures, requested_claims)
+
+    sd_jwt_presentation = issuer_jwt + "~"
+    if selected_disclosures:
+        sd_jwt_presentation = issuer_jwt + "~" + "~".join(selected_disclosures) + "~"
+
+    if skip_kb_jwt or holder_priv is None:
+        return sd_jwt_presentation
+    kb_jwt = _build_kb_jwt(sd_jwt_presentation, audience, nonce, holder_priv)
+    return sd_jwt_presentation + kb_jwt
+
+
+def _build_presentation_submission(presentation_definition: dict) -> dict:
+    descriptors = presentation_definition.get("input_descriptors", [])
+    descriptor_map = []
+    for index, descriptor in enumerate(descriptors):
+        descriptor_map.append(
+            {
+                "id": descriptor["id"],
+                "format": "vc+sd-jwt",
+                "path": "$" if len(descriptors) == 1 else f"$[{index}]",
+            }
+        )
+
+    return {
+        "id": f"presentation_submission_{int(time.time())}",
+        "definition_id": presentation_definition.get("id", "unknown"),
+        "descriptor_map": descriptor_map,
+    }
+
+
+def _submit_vp(
+    response_uri: str,
+    vp_token: str,
+    presentation_submission: dict | None,
+    state: str | None,
+    credential_query_id: str | None,
+    use_dcql: bool,
+) -> dict:
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if use_dcql:
+        if not credential_query_id:
+            raise ValueError("credential_query_id required for DCQL")
+        data = {"vp_token": json.dumps({credential_query_id: [vp_token]})}
+    else:
+        if not presentation_submission:
+            raise ValueError("presentation_submission required for Presentation Exchange")
+        data = {
+            "vp_token": json.dumps([vp_token]),
+            "presentation_submission": json.dumps(presentation_submission),
+        }
+
+    if state:
+        data["state"] = state
+
+    response = requests.post(response_uri, data=data, headers=headers, timeout=30)
+    if response.status_code >= 400:
+        raise RuntimeError(f"VP submission failed: {response.status_code} - {response.text}")
+
+    try:
+        return response.json()
+    except Exception:
+        return {"status": "success", "raw": response.text}
+
+
+def present_sd_jwt_credential(
+    presentation_request_uri: str,
+    sd_jwt_credential: str,
+    holder_priv: ec.EllipticCurvePrivateKey,
+    requested_claims: list[str] | None = None,
+) -> dict:
+    auth_request = parse_presentation_request_uri(presentation_request_uri)
+    client_id = auth_request.get("client_id", "")
+    response_uri = auth_request.get("response_uri") or auth_request.get("redirect_uri", "")
+    nonce = auth_request.get("nonce", "")
+    state = auth_request.get("state")
+    presentation_definition = auth_request.get("presentation_definition", {})
+    dcql_query = auth_request.get("dcql_query", {})
+
+    if not response_uri:
+        raise RuntimeError("No response_uri in presentation request")
+
+    credential_query_id, requested_claims, _ = extract_credential_query_and_requested_claims(
+        auth_request=auth_request,
+        requested_claims=requested_claims,
+    )
+
+    issuer_jwt, _, _ = parse_sd_jwt(sd_jwt_credential)
+    payload = jwt.decode(issuer_jwt, options={"verify_signature": False})
+    has_cnf = "cnf" in payload
+    skip_kb_jwt = not has_cnf
+
+    vp_token = _build_vp_token(
+        sd_jwt_credential=sd_jwt_credential,
+        audience=client_id or response_uri,
+        nonce=nonce,
+        holder_priv=holder_priv,
+        requested_claims=requested_claims,
+        skip_kb_jwt=skip_kb_jwt,
+    )
+
+    use_dcql = bool(dcql_query)
+    presentation_submission = None if use_dcql else _build_presentation_submission(presentation_definition)
+
+    return _submit_vp(
+        response_uri=response_uri,
+        vp_token=vp_token,
+        presentation_submission=presentation_submission,
+        state=state,
+        credential_query_id=credential_query_id,
+        use_dcql=use_dcql,
+    )

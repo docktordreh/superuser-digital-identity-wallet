@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eudi-wallet-simulator"
+version = "0.1.0"
+description = "Standalone EUDI wallet simulator with pluggable credential formats"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "cryptography>=42",
+  "PyJWT>=2.8",
+  "requests>=2.31",
+]
+
+[project.scripts]
+eudi-wallet-simulator = "wallet_simulator:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
